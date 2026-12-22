@@ -1,0 +1,54 @@
+# anon custom rules configuration
+# Place this file in your project root or pass with --config flag
+#
+# Usage: anon anonymize ./project ./project.anon --config rules.yaml
+
+# Your company names (matched case-insensitively, whole-word)
+company_names:
+  - AcmeCorp
+
+
+# Internal domain names (and subdomains) to anonymize
+domains:
+  - acme-corp.net
+  - 172.16.2.15
+
+
+# Known internal usernames / LDAP accounts
+usernames:
+  - John
+
+emails: 
+  - developer@acmecorp.local
+
+# Custom regex rules for project-specific patterns
+custom_regex:
+  # Jira-style ticket IDs with your project prefixes
+  - pattern: "\\b(ACM-[0-9]+)\\b"
+    replace_template: "TIKET-{id}"
+    description: "Jira tickets"
+
+  # Internal feature flag IDs
+  - pattern: "\\b(FF_[A-Z_]{3,30})\\b"
+    replace_template: "FEATURE_{id}"
+    description: "Internal feature flag names"
+
+  # Internal service names following naming convention
+  - pattern: "\\b(game-[a-z][a-z0-9-]{2,30}-(?:service|worker|api))\\b"
+    replace_template: "service_{id}"
+    description: "Internal microservice names"
+
+
+# Additional file/directory patterns to ignore (fnmatch syntax)
+ignore_patterns:
+  - "*.min.js"
+  - "*.bundle.js"
+  - "coverage"
+  - ".coverage"
+
+
+# Values that should NEVER be anonymized even if detected
+# (useful for public values that happen to match patterns)
+preserve_values:
+  - "public@example.com"
+

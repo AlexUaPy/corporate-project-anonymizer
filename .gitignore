@@ -1,0 +1,18 @@
+.gradle/
+**/build/
+out/
+.idea/
+*.iml
+
+# Local environment and player saves
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+Thumbs.db
+.DS_Store
+phase*/
+AGENTS.md
