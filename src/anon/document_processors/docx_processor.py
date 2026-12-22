@@ -8,6 +8,11 @@ and document metadata (author, company, title).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+
+from anon.anonymizers.text_anonymizer import spans
+
+from anon.document_processors.content import CORE_FIELDS, paragraphs
 
 from anon.domain.interfaces import Anonymizer, Detector, Restorer
 from anon.domain.models import FileProcessingResult, MappingDatabase
@@ -41,10 +46,9 @@ class DocxProcessor:
         )
 
         try:
-            import docx  # type: ignore[import]
+            import docx
         except ImportError:
-            result.skipped = True
-            result.skip_reason = "python-docx not installed"
+            result.error = "python-docx not installed"
             return result
 
         try:
@@ -55,68 +59,50 @@ class DocxProcessor:
 
         total_replacements = 0
 
-        def _process_paragraph(para: object) -> int:
-            """Anonymize text in a paragraph, preserving runs."""
-            count = 0
-            for run in para.runs:  # type: ignore[attr-defined]
-                if not run.text:
-                    continue
-                matches = []
-                for detector in detectors:
-                    try:
-                        matches.extend(detector.detect(run.text, source_path))
-                    except Exception:
-                        pass
-                if matches:
-                    new_text, n = anonymizer.anonymize(run.text, matches, mapping)
-                    run.text = new_text
-                    count += n
+        def _process_paragraph(para: Any) -> int:
+            text = para.text
+            if not text:
+                return 0
+            matches = [m for detector in detectors for m in detector.detect(text, source_path)]
+            expected, count = anonymizer.anonymize(text, matches, mapping)
+            if not count:
+                return 0
+            runs = para.runs
+            if "".join(run.text for run in runs) != text:
+                raise ValueError("Unsupported inline Word content")
+            # Edits from the right keep all earlier character offsets valid.
+            offsets = []
+            offset = 0
+            for run in runs:
+                offsets.append((offset, offset + len(run.text), run))
+                offset += len(run.text)
+            for hit in reversed(spans(text, matches)):
+                for left, right, run in offsets:
+                    if left >= hit.end or right <= hit.start or left == right:
+                        continue
+                    token = mapping.entries[hit.original].anonymized if left <= hit.start else ""
+                    run.text = run.text[:max(0, hit.start-left)] + token + run.text[hit.end-left:]
+            if para.text != expected:
+                raise ValueError("Word text projection failed")
             return count
 
-        # Process body paragraphs
-        for para in doc.paragraphs:
+        for para in paragraphs(doc):
             total_replacements += _process_paragraph(para)
-
-        # Process tables
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    for para in cell.paragraphs:
-                        total_replacements += _process_paragraph(para)
-
-        # Process headers and footers
-        for section in doc.sections:
-            for container in [
-                section.header,
-                section.footer,
-                section.even_page_header,
-                section.even_page_footer,
-            ]:
-                if container is not None:
-                    for para in container.paragraphs:
-                        total_replacements += _process_paragraph(para)
 
         # Anonymize document metadata
         core_props = doc.core_properties
-        for attr in ("author", "company", "title", "subject", "comments", "last_modified_by"):
-            try:
-                val = getattr(core_props, attr, None)
-                if val and isinstance(val, str):
-                    matches = []
-                    for detector in detectors:
-                        try:
-                            matches.extend(detector.detect(val, source_path))
-                        except Exception:
-                            pass
-                    if matches:
-                        new_val, n = anonymizer.anonymize(val, matches, mapping)
-                        setattr(core_props, attr, new_val)
-                        total_replacements += n
-                    elif attr in ("author", "company"):
-                        # Always scrub author/company even if not detected
-                        setattr(core_props, attr, "anonymous")
-            except Exception:
-                pass
+        for attr in CORE_FIELDS:
+            val = getattr(core_props, attr, None)
+            if val and isinstance(val, str):
+                matches = []
+                for detector in detectors:
+                    matches.extend(detector.detect(val, source_path))
+                if matches:
+                    new_val, n = anonymizer.anonymize(val, matches, mapping)
+                    setattr(core_props, attr, new_val)
+                    total_replacements += n
+                elif attr in ("author", "company"):
+                    setattr(core_props, attr, "anonymous")
 
         result.replacements_made = total_replacements
 
@@ -143,10 +129,9 @@ class DocxProcessor:
         )
 
         try:
-            import docx  # type: ignore[import]
+            import docx
         except ImportError:
-            result.skipped = True
-            result.skip_reason = "python-docx not installed"
+            result.error = "python-docx not installed"
             return result
 
         try:
@@ -160,20 +145,8 @@ class DocxProcessor:
                 if run.text:
                     run.text = restorer.restore(run.text, mapping)
 
-        for para in doc.paragraphs:
+        for para in paragraphs(doc):
             _restore_paragraph(para)
-
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    for para in cell.paragraphs:
-                        _restore_paragraph(para)
-
-        for section in doc.sections:
-            for container in [section.header, section.footer]:
-                if container is not None:
-                    for para in container.paragraphs:
-                        _restore_paragraph(para)
 
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)

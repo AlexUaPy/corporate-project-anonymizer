@@ -8,7 +8,6 @@ actual corporate values. Same input always produces same output.
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 from anon.domain.models import (
@@ -17,9 +16,6 @@ from anon.domain.models import (
     MappingDatabase,
     SensitivityCategory,
 )
-from anon.utils.logging import get_logger
-
-logger = get_logger(__name__)
 
 
 # ── Replacement templates by category ────────────────────────────────────────
@@ -78,7 +74,9 @@ def _make_replacement(
             parts = original.rsplit(":", 1)
             if parts[1].isdigit():
                 port = f":{parts[1]}"
-        return f"10.0.{counter % 255}.1{port}"
+        if counter >= 1 << 24:
+            raise ValueError("IPv4 replacement space exhausted")
+        return f"10.{counter >> 16}.{(counter >> 8) & 255}.{counter & 255}{port}"
 
     if category == SensitivityCategory.TICKET:
         # Preserve ticket prefix shape
@@ -88,7 +86,7 @@ def _make_replacement(
         return f"TICKET-{counter}"
 
     if category == SensitivityCategory.SSH_KEY:
-        return "-----BEGIN PRIVATE KEY-----\n[REDACTED]\n-----END PRIVATE KEY-----"
+        return f"ssh_key_{counter:03d}"
 
     return template.format(id=counter)
 
@@ -124,111 +122,111 @@ def _replace_url(original: str, counter: int) -> str:
         return f"https://host_{counter:03d}.example.com"
 
 
-class TextAnonymizer:
-    """
-    Replaces detected sensitive values in text content.
-
-    Uses longest-match-first to handle overlapping detections,
-    and is fully deterministic via the MappingDatabase counters.
-    """
-
-    def anonymize(
-        self,
-        content: str,
-        matches: list[DetectionMatch],
-        mapping: MappingDatabase,
-    ) -> tuple[str, int]:
-        """
-        Replace all detected matches in content.
-
-        Args:
-            content: Original text content.
-            matches: Detected sensitive matches.
-            mapping: Mapping database (updated in-place).
-
-        Returns:
-            (anonymized_content, number_of_replacements)
-        """
-        if not matches:
-            return content, 0
-
-        # Deduplicate by original value - no need to process same value twice
-        unique_values: dict[str, DetectionMatch] = {}
-        for m in matches:
-            if m.original not in unique_values:
-                unique_values[m.original] = m
-
-        # Build replacements dict: original -> anonymized
-        replacements: dict[str, str] = {}
-        for original, match in unique_values.items():
-            existing = mapping.get_anonymized(original)
-            if existing is not None:
-                replacements[original] = existing
-            else:
-                counter = mapping.next_counter(match.category)
-                anonymized = _make_replacement(original, match.category, counter)
-                entry = AnonymizationEntry(
-                    original=original,
-                    anonymized=anonymized,
-                    category=match.category,
-                    counter=counter,
-                )
-                mapping.add_entry(entry)
-                replacements[original] = anonymized
-                logger.debug(
-                    "new_mapping",
-                    original=original[:40],
-                    anonymized=anonymized,
-                    category=match.category.value,
-                )
-
-        # Apply replacements: longest-first to avoid partial replacements
-        result, count = _apply_replacements(content, replacements)
-        return result, count
+def spans(content: str, matches: list[DetectionMatch]) -> list[DetectionMatch]:
+    """Merge crossing spans. Nested hits belong to the outermost match."""
+    selected: list[DetectionMatch] = []
+    for m in sorted(matches, key=lambda x: (x.start, -x.end, -x.confidence, x.category.value)):
+        if not (0 <= m.start < m.end <= len(content)) or content[m.start:m.end] != m.original:
+            raise ValueError("Detector returned inconsistent offsets")
+        if not selected or m.start >= selected[-1].end:
+            selected.append(m)
+        elif m.end > selected[-1].end:
+            start = selected[-1].start
+            selected[-1] = DetectionMatch(
+                original=content[start:m.end], start=start, end=m.end,
+                category=SensitivityCategory.CUSTOM,
+            )
+    return selected
 
 
-def _apply_replacements(content: str, replacements: dict[str, str]) -> tuple[str, int]:
-    """
-    Apply all replacements to content.
+# Reserve the identifying stem even if a literal occurs in a different file.
+_STEMS = re.compile(
+    r"(?:company_|host_|user_|secret_|api_key_|jwt_token_|ssh_key_|db_|infra_|"
+    r"custom_|value_|PROJ-|TICKET-)[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+"
+)
 
-    Sorts by length descending to handle cases where one value is a
-    substring of another (e.g. "api.company.local" before "company.local").
-    """
-    if not replacements:
-        return content, 0
 
-    count = 0
-    # Sort longest-first for correct substring handling
-    sorted_items = sorted(replacements.items(), key=lambda kv: len(kv[0]), reverse=True)
+class MappingPlan:
+    def __init__(self) -> None:
+        self.reserved: set[str] = set()
+        self.values: dict[str, SensitivityCategory] = {}
 
-    for original, anonymized in sorted_items:
-        if original in content:
-            occurrences = content.count(original)
-            content = content.replace(original, anonymized)
-            count += occurrences
+    def observe(self, text: str, selected: list[DetectionMatch]) -> None:
+        for stem in _STEMS.findall(text):
+            # Also reserve prefixes: PROJ-1 would otherwise rewrite PROJ-123.
+            for size in range(1, min(len(stem), 32) + 1):
+                if stem[size - 1].isdigit():
+                    self.reserved.add(stem[:size])
+        for match in selected:
+            self.values.setdefault(match.original, match.category)
 
-    return content, count
+    def allocate(self, mapping: MappingDatabase) -> None:
+        used = set(mapping.to_simple_dict().values())
+        for original, category in self.values.items():
+            if original in mapping.entries:
+                continue
+            while True:
+                counter = mapping.next_counter(category)
+                token = _make_replacement(original, category, counter)
+                stem = _STEMS.search(token)
+                if token not in used and token != original and (
+                    stem is None or stem.group() not in self.reserved
+                ):
+                    break
+            mapping.add_entry(AnonymizationEntry(
+                original=original, anonymized=token, category=category, counter=counter,
+            ))
+            used.add(token)
 
 
 class TextRestorer:
-    """
-    Restores anonymized content to original values using mapping database.
-    """
+    """One substitution pass, never reprocess restored values."""
+    def __init__(self, mapping: MappingDatabase | None = None) -> None:
+        self._mapping = mapping
+        self._reverse: dict[str, str] = {}
+        self._pattern: re.Pattern[str] | None = None
+        if mapping is not None:
+            for entry in mapping.entries.values():
+                if not entry.anonymized or entry.anonymized in self._reverse:
+                    raise ValueError("Empty or ambiguous replacement")
+                self._reverse[entry.anonymized] = entry.original
+            if self._reverse:
+                tokens = sorted(self._reverse, key=len, reverse=True)
+                self._pattern = re.compile("|".join(map(re.escape, tokens)))
 
     def restore(self, content: str, mapping: MappingDatabase) -> str:
-        """
-        Replace all anonymized values with their originals.
-
-        Uses reverse mapping (anonymized -> original).
-        """
-        if not mapping.entries:
+        if mapping is not self._mapping:
+            return TextRestorer(mapping).restore(content, mapping)
+        if self._pattern is None:
             return content
+        return self._pattern.sub(lambda match: self._reverse[match.group()], content)
 
-        # Build reverse mapping
-        reverse: dict[str, str] = {
-            entry.anonymized: entry.original
-            for entry in mapping.entries.values()
-        }
 
-        result, _ = _apply_replacements(content, reverse)
-        return result
+class TextAnonymizer:
+    def __init__(self, planned: MappingDatabase | None = None) -> None:
+        self._planned = planned
+        self._inverse = TextRestorer(planned)
+
+    def anonymize(
+        self, content: str, matches: list[DetectionMatch], mapping: MappingDatabase,
+    ) -> tuple[str, int]:
+        selected = spans(content, matches)
+        if self._planned is None:
+            plan = MappingPlan()
+            plan.observe(content, selected)
+            plan.allocate(mapping)
+        elif mapping is not self._planned:
+            raise ValueError("Unexpected mapping")
+        chunks: list[str] = []
+        cursor = 0
+        for match in selected:
+            token = mapping.get_anonymized(match.original)
+            if not token:
+                raise ValueError("Detected value missing from frozen plan")
+            chunks.extend((content[cursor:match.start], token))
+            cursor = match.end
+        chunks.append(content[cursor:])
+        result = "".join(chunks)
+        if self._inverse.restore(result, mapping) != content:
+            raise ValueError("Ambiguous substitution: round-trip failed")
+        return result, len(selected)

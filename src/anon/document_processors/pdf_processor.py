@@ -9,12 +9,25 @@ with full fidelity is out of scope without heavyweight deps).
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from anon.domain.interfaces import Anonymizer, Detector, Restorer
 from anon.domain.models import FileProcessingResult, MappingDatabase
 from anon.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def pdf_text(reader: Any) -> str:
+    pages = [page.extract_text() or "" for page in reader.pages]
+    if not pages or any(not page.strip() for page in pages):
+        raise ValueError("PDF page has no extractable text")
+    return "\n\n--- Page Break ---\n\n".join(pages)
+
+
+def read_pdf(path: Path) -> str:
+    from pypdf import PdfReader
+    return pdf_text(PdfReader(str(path)))
 
 
 class PdfProcessor:
@@ -25,10 +38,7 @@ class PdfProcessor:
     this processor:
     1. Extracts all text from the PDF.
     2. Anonymizes the extracted text.
-    3. Writes an anonymized .txt file alongside the original PDF copy.
-    4. Copies the original PDF (for structure preservation).
-
-    The anonymized text file can be shared with AI systems.
+    3. Writes only the processed text.
 
     Implements the FileProcessor protocol.
     """
@@ -50,38 +60,10 @@ class PdfProcessor:
             success=False,
         )
 
-        try:
-            from pypdf import PdfReader  # type: ignore[import]
-        except ImportError:
-            result.skipped = True
-            result.skip_reason = "pypdf not installed"
-            return result
-
-        try:
-            reader = PdfReader(str(source_path))
-        except Exception as e:
-            result.error = f"Cannot open PDF: {e}"
-            return result
-
-        # Extract all text
-        pages: list[str] = []
-        for page in reader.pages:
-            try:
-                text = page.extract_text() or ""
-                pages.append(text)
-            except Exception as e:
-                logger.warning("pdf_page_error", path=str(source_path), error=str(e))
-                pages.append("")
-
-        full_text = "\n\n--- Page Break ---\n\n".join(pages)
-
-        # Detect and anonymize
+        full_text = read_pdf(source_path)
         all_matches = []
         for detector in detectors:
-            try:
-                all_matches.extend(detector.detect(full_text, source_path))
-            except Exception:
-                pass
+            all_matches.extend(detector.detect(full_text, source_path))
 
         result.matches_found = len(all_matches)
 
@@ -96,18 +78,8 @@ class PdfProcessor:
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             txt_path = dest_path.with_suffix(".anonymized.txt")
-            header = (
-                f"# Anonymized PDF: {source_path.name}\n"
-                f"# Original pages: {len(pages)}\n"
-                f"# Replacements made: {replacements}\n"
-                f"# This is extracted text only; the original PDF structure is preserved separately.\n\n"
-            )
-            txt_path.write_text(header + anonymized_text, encoding="utf-8")
-
-            # Also copy the PDF (structure without readable sensitive text)
-            import shutil
-            shutil.copy2(source_path, dest_path)
-
+            txt_path.write_bytes(anonymized_text.encode("utf-8"))
+            result.dest_path = txt_path
             result.success = True
         except OSError as e:
             result.error = f"Write error: {e}"

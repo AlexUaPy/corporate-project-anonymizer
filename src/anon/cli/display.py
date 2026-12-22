@@ -101,7 +101,8 @@ def print_scan_result(result: ScanResult, source: Path) -> None:
     summary = Table(show_header=False)
     summary.add_column("Metric", style="cyan")
     summary.add_column("Value", justify="right", style="bold")
-    summary.add_row("Total files scanned", str(result.total_files))
+    summary.add_row("Files checked", str(result.total_files - result.unchecked_files))
+    summary.add_row("Unchecked files", str(result.unchecked_files))
     summary.add_row(
         "Files with sensitive data",
         f"[yellow]{result.files_with_sensitive_data}[/yellow]",
@@ -110,6 +111,8 @@ def print_scan_result(result: ScanResult, source: Path) -> None:
     console.print(summary)
 
     if not result.matches_by_category:
+        if result.unchecked_files:
+            return
         console.print("\n[green]No sensitive data detected.[/green]")
         return
 

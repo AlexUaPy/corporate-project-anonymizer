@@ -47,6 +47,7 @@ def load_rules(config_path: Path) -> RulesConfig:
     logger.info(
         "rules_loaded",
         path=str(config_path),
+        usernames=len(config.usernames),
         company_names=len(config.company_names),
         domains=len(config.domains),
         custom_regex=len(config.custom_regex),
@@ -61,19 +62,8 @@ def validate_rules(config_path: Path) -> list[str]:
     Returns:
         List of validation error messages. Empty means valid.
     """
-    issues: list[str] = []
-
     try:
-        config = load_rules(config_path)
-    except ValueError as e:
-        return [str(e)]
-
-    import re
-
-    for rule in config.custom_regex:
-        try:
-            re.compile(rule.pattern)
-        except re.error as e:
-            issues.append(f"Invalid regex pattern '{rule.pattern}': {e}")
-
-    return issues
+        load_rules(config_path)
+    except ValueError as exc:
+        return [str(exc)]
+    return []

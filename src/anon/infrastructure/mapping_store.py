@@ -61,6 +61,15 @@ def save_mapping(mapping: MappingDatabase, dest_dir: Path) -> Path:
     return mapping_path
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key in mapping")
+        result[key] = value
+    return result
+
+
 def load_mapping(source_dir: Path) -> MappingDatabase:
     """
     Load a mapping database from a JSON file in source_dir.
@@ -76,6 +85,11 @@ def load_mapping(source_dir: Path) -> MappingDatabase:
         ValueError: If the mapping file is malformed.
     """
     mapping_path = source_dir / MAPPING_FILENAME
+    private = source_dir / "private" / MAPPING_FILENAME
+    if private.is_file():
+        if mapping_path.exists():
+            raise ValueError("Ambiguous mapping layout")
+        mapping_path = private
 
     if not mapping_path.exists():
         raise FileNotFoundError(
@@ -84,12 +98,15 @@ def load_mapping(source_dir: Path) -> MappingDatabase:
         )
 
     try:
-        data = json.loads(mapping_path.read_text(encoding="utf-8"))
+        data = json.loads(mapping_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
     except json.JSONDecodeError as e:
         raise ValueError(f"Malformed mapping file at {mapping_path}: {e}") from e
 
     entries: dict[str, AnonymizationEntry] = {}
-    for original, entry_data in data.get("entries", {}).items():
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        raise ValueError("Invalid mapping structure")
+    used: set[str] = set()
+    for original, entry_data in data["entries"].items():
         try:
             entries[original] = AnonymizationEntry(
                 original=entry_data["original"],
@@ -97,8 +114,12 @@ def load_mapping(source_dir: Path) -> MappingDatabase:
                 category=SensitivityCategory(entry_data["category"]),
                 counter=entry_data["counter"],
             )
-        except (KeyError, ValueError) as e:
-            logger.warning("entry_parse_error", original=original[:40], error=str(e))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid mapping entry") from exc
+        item = entries[original]
+        if not original or item.original != original or not item.anonymized or item.anonymized in used:
+            raise ValueError("Inconsistent or ambiguous mapping")
+        used.add(item.anonymized)
 
     mapping = MappingDatabase(
         version=data.get("version", "1.0"),

@@ -54,28 +54,20 @@ class TextFileProcessor:
                     path=str(source_path),
                     size_mb=file_size // (1024 * 1024),
                 )
-                result.skipped = True
-                result.skip_reason = f"File too large ({file_size // (1024*1024)} MB > 10 MB)"
+                result.error = "Text file exceeds the processing limit"
                 return result
 
-            content = source_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
-            result.error = f"Read error: {e}"
+            content = source_path.read_bytes().decode("utf-8")
+            if "\x00" in content:
+                result.error = "Unexpected binary content"
+                return result
+        except (UnicodeError, OSError) as exc:
+            result.error = f"Read error: {exc}"
             return result
 
-        # Run all detectors
         all_matches = []
         for detector in detectors:
-            try:
-                matches = detector.detect(content, source_path)
-                all_matches.extend(matches)
-            except Exception as e:
-                logger.warning(
-                    "detector_error",
-                    detector=detector.name,
-                    path=str(source_path),
-                    error=str(e),
-                )
+            all_matches.extend(detector.detect(content, source_path))
 
         result.matches_found = len(all_matches)
 
@@ -92,9 +84,9 @@ class TextFileProcessor:
         # Write output
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_text(anonymized_content, encoding="utf-8")
+            dest_path.write_bytes(anonymized_content.encode("utf-8"))
             result.success = True
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             result.error = f"Write error: {e}"
 
         return result
@@ -114,8 +106,8 @@ class TextFileProcessor:
         )
 
         try:
-            content = source_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
+            content = source_path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError) as e:
             result.error = f"Read error: {e}"
             return result
 
@@ -127,9 +119,9 @@ class TextFileProcessor:
 
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_text(restored_content, encoding="utf-8")
+            dest_path.write_bytes(restored_content.encode("utf-8"))
             result.success = True
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             result.error = f"Write error: {e}"
 
         return result

@@ -186,9 +186,10 @@ def is_binary_file(path: Path, sample_size: int = 8192) -> bool:
         if b"\x00" in chunk:
             return True
         # Try to decode as UTF-8
-        chunk.decode("utf-8")
+        import codecs
+        codecs.getincrementaldecoder("utf-8")().decode(chunk, final=len(chunk) < sample_size)
         return False
-    except (OSError, UnicodeDecodeError):
+    except UnicodeDecodeError:
         return True
 
 
@@ -204,10 +205,7 @@ def collect_files(
     result: list[Path] = []
 
     def _walk(directory: Path) -> None:
-        try:
-            entries = sorted(directory.iterdir())
-        except PermissionError:
-            return
+        entries = sorted(directory.iterdir())
 
         for entry in entries:
             if entry.is_symlink():

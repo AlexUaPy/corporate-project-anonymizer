@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from anon.detectors.context import technical
 from typing import Callable
 
 from anon.domain.models import DetectionMatch, SensitivityCategory
@@ -43,6 +45,12 @@ def _build_patterns() -> list[RegexPattern]:
         (
             "url_with_auth",
             r"(https?://[a-zA-Z0-9._\-]+:[a-zA-Z0-9._\-]+@[a-zA-Z0-9._\-/:#?=&%+]+)",
+            SensitivityCategory.URL,
+            1,
+        ),
+        (
+            "ipv4_url",
+            r"(https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:[/?#][a-zA-Z0-9._\-/:#?=&%+]*)?)(?![\w.:-])",
             SensitivityCategory.URL,
             1,
         ),
@@ -304,6 +312,9 @@ class RegexDetector:
 
                 start = m.start(rp.group)
                 end = m.end(rp.group)
+
+                if technical(rp.name, content, file_path, start, end):
+                    continue
 
                 # Deduplicate overlapping spans
                 span = (start, end)

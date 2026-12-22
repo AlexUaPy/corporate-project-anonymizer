@@ -4,7 +4,9 @@ Configuration models for custom rules and application settings.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import re
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class CustomRegexRule(BaseModel):
@@ -16,6 +18,16 @@ class CustomRegexRule(BaseModel):
         description="Replacement template. Use {id} for the counter.",
     )
     description: str = Field(default="", description="Human-readable description")
+
+
+    @field_validator("pattern")
+    @classmethod
+    def check_pattern(cls, pattern: str) -> str:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError("Invalid regex pattern") from exc
+        return pattern
 
 
 class RulesConfig(BaseModel):

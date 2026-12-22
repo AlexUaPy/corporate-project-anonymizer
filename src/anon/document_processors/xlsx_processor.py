@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from anon.document_processors.excel_refs import rewrite
+
 from anon.domain.interfaces import Anonymizer, Detector, Restorer
 from anon.domain.models import FileProcessingResult, MappingDatabase
 from anon.utils.logging import get_logger
@@ -41,10 +43,9 @@ class XlsxProcessor:
         )
 
         try:
-            import openpyxl  # type: ignore[import]
+            import openpyxl
         except ImportError:
-            result.skipped = True
-            result.skip_reason = "openpyxl not installed"
+            result.error = "openpyxl not installed"
             return result
 
         try:
@@ -55,21 +56,14 @@ class XlsxProcessor:
 
         total_replacements = 0
 
-        for sheet in wb.worksheets:
-            for row in sheet.iter_rows():
-                for cell in row:
-                    if cell.value is None or not isinstance(cell.value, str):
-                        continue
-                    matches = []
-                    for detector in detectors:
-                        try:
-                            matches.extend(detector.detect(cell.value, source_path))
-                        except Exception:
-                            pass
-                    if matches:
-                        new_val, n = anonymizer.anonymize(cell.value, matches, mapping)
-                        cell.value = new_val
-                        total_replacements += n
+        def transform(text: str) -> str:
+            nonlocal total_replacements
+            matches = [hit for detector in detectors for hit in detector.detect(text, source_path)]
+            value, count = anonymizer.anonymize(text, matches, mapping)
+            total_replacements += count
+            return value
+
+        rewrite(wb, transform)
 
         # Scrub workbook metadata
         props = wb.properties
@@ -77,8 +71,8 @@ class XlsxProcessor:
             try:
                 if getattr(props, attr, None):
                     setattr(props, attr, "anonymous")
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ValueError("Cannot clear workbook metadata") from exc
 
         result.replacements_made = total_replacements
 
@@ -105,10 +99,9 @@ class XlsxProcessor:
         )
 
         try:
-            import openpyxl  # type: ignore[import]
+            import openpyxl
         except ImportError:
-            result.skipped = True
-            result.skip_reason = "openpyxl not installed"
+            result.error = "openpyxl not installed"
             return result
 
         try:
@@ -117,11 +110,11 @@ class XlsxProcessor:
             result.error = f"Cannot open xlsx: {e}"
             return result
 
-        for sheet in wb.worksheets:
-            for row in sheet.iter_rows():
-                for cell in row:
-                    if cell.value and isinstance(cell.value, str):
-                        cell.value = restorer.restore(cell.value, mapping)
+        try:
+            rewrite(wb, lambda text: restorer.restore(text, mapping))
+        except Exception as exc:
+            result.error = f"Workbook restore failed ({type(exc).__name__})"
+            return result
 
         try:
             dest_path.parent.mkdir(parents=True, exist_ok=True)

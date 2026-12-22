@@ -137,6 +137,7 @@ class ScanResult(BaseModel):
     """Result of scanning a project without anonymizing."""
 
     total_files: int = Field(default=0)
+    unchecked_files: int = 0
     files_with_sensitive_data: int = Field(default=0)
     total_matches: int = Field(default=0)
     matches_by_category: dict[str, int] = Field(default_factory=dict)

@@ -5,6 +5,8 @@ Structured logging setup using structlog.
 from __future__ import annotations
 
 import logging
+from typing import cast
+
 import structlog
 
 
@@ -35,4 +37,4 @@ def setup_logging(verbose: bool = False) -> None:
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:
     """Return a bound structlog logger for the given module name."""
-    return structlog.get_logger(name)  # type: ignore[return-value]
+    return cast(structlog.stdlib.BoundLogger, structlog.get_logger(name))

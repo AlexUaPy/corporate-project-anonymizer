@@ -16,9 +16,8 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 import typer
-from rich.prompt import Confirm
 
-from anon.application.service import AnonymizationService
+from anon.application.service import SAFE_THRESHOLD, AnonymizationService
 from anon.cli.display import (
     console,
     print_error,
@@ -33,7 +32,7 @@ from anon.cli.display import (
 from anon.domain.models import FileProcessingResult, ProcessingMode
 from anon.infrastructure.mapping_store import load_mapping
 from anon.rules.config import RulesConfig
-from anon.rules.loader import load_rules, validate_rules
+from anon.rules.loader import load_rules
 from anon.utils.logging import setup_logging
 
 app = typer.Typer(
@@ -114,13 +113,22 @@ def cmd_anonymize(
         print_error(f"Source does not exist: {source}")
         raise typer.Exit(1)
 
-    if dest.exists() and any(dest.iterdir()):
-        if not Confirm.ask(
-            f"[yellow]Destination '{dest}' is not empty. Continue?[/yellow]"
-        ):
-            raise typer.Exit(0)
-
     rules = _load_config(config)
+
+    if safe and interactive:
+        raise typer.BadParameter("--safe and --interactive cannot be combined")
+    if safe:
+        print_warning(f"Confidence >= {SAFE_THRESHOLD:.2f} only. Lower-confidence values "
+                      "may remain visible. Review output manually.")
+
+    def confirm(summary: str, details: list[str]) -> bool:
+        typer.echo(summary)
+        for line in details:
+            typer.echo(f"  {line}")
+        try:
+            return typer.confirm("Apply this plan?", default=False)
+        except (typer.Abort, EOFError):
+            return False
 
     mode = ProcessingMode.SAFE if safe else (
         ProcessingMode.INTERACTIVE if interactive else ProcessingMode.AUTOMATIC
@@ -136,6 +144,7 @@ def cmd_anonymize(
     service = AnonymizationService(
         rules_config=rules,
         mode=mode,
+        confirm_callback=confirm if interactive else None,
         workers=workers,
         verbose=verbose,
     )
@@ -169,7 +178,9 @@ def cmd_anonymize(
         print_warning(f"{summary.failed_files} file(s) failed to process.")
         raise typer.Exit(2)
 
-    print_success(f"Done. Mapping saved to: {summary.mapping_path}")
+    print_success(f"Review only {dest / 'share'} before sharing.")
+    print_warning("Keep the result root and private mapping confidential. "
+                  "Binary files are excluded. PDFs are text-only.")
 
 
 # ── restore command ───────────────────────────────────────────────────────────
@@ -269,9 +280,12 @@ def cmd_scan(
         result = service.scan_project(source)
     except Exception as e:
         print_error(str(e))
-        raise typer.Exit(1)
+        raise typer.Exit(2) from e
 
     print_scan_result(result, source)
+    if result.unchecked_files:
+        print_warning(f"Incomplete scan: {result.unchecked_files} unchecked file(s).")
+        raise typer.Exit(2)
 
     # Exit code 1 if sensitive data was found (useful in CI pipelines)
     if result.total_matches > 0:
@@ -297,24 +311,12 @@ def cmd_validate_rules(
         print_error(f"Config file not found: {config}")
         raise typer.Exit(1)
 
-    issues = validate_rules(config)
-    if issues:
-        console.print(f"\n[bold red]Found {len(issues)} issue(s):[/bold red]")
-        for issue in issues:
-            console.print(f"  [red]•[/red] {issue}")
-        raise typer.Exit(1)
-    else:
-        print_success(f"Config file is valid: {config}")
-        try:
-            rules = load_rules(config)
-            console.print(f"  Company names: {len(rules.company_names)}")
-            console.print(f"  Domains:       {len(rules.domains)}")
-            console.print(f"  Custom regex:  {len(rules.custom_regex)}")
-        except Exception:
-            pass
-
-
-# ── show-mapping command ──────────────────────────────────────────────────────
+    rules = _load_config(config)
+    print_success(f"Config file is valid: {config}")
+    console.print(f"  Usernames: {len(rules.usernames)}")
+    console.print(f"  Company names: {len(rules.company_names)}")
+    console.print(f"  Domains:       {len(rules.domains)}")
+    console.print(f"  Custom regex:  {len(rules.custom_regex)}")
 
 
 @app.command("show-mapping")
@@ -345,12 +347,19 @@ def cmd_show_mapping(
         print_error(str(e))
         raise typer.Exit(1)
 
+    if export:
+        export = export.resolve()
+        root = source.parent if source.name.casefold() == "private" else source
+        if export.is_relative_to((root / "share").resolve()) or export.exists():
+            print_error("Choose a new private export path outside share.")
+            raise typer.Exit(2)
     print_mapping(mapping)
 
     if export:
         import json
         simple = mapping.to_simple_dict()
-        export.write_text(json.dumps(simple, indent=2, ensure_ascii=False), encoding="utf-8")
+        with export.open("x", encoding="utf-8") as stream:
+            json.dump(simple, stream, indent=2, ensure_ascii=False)
         print_success(f"Mapping exported to: {export}")
 
 

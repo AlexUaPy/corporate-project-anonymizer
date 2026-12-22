@@ -9,14 +9,35 @@
 
 `anon` is an enterprise-grade CLI tool that recursively scans corporate projects, detects sensitive information, and replaces it with deterministic, semantically-meaningful placeholders — **preserving context for LLMs** while hiding actual corporate data.
 
-The anonymization is **fully reversible**: a mapping file is generated alongside the anonymized project, allowing exact restoration of the original values.
+Use an empty destination outside the input. Review only `share/` and keep `private/` confidential.
+Pass the result root to restore and show-mapping. Legacy root mappings remain readable.
+A failed processing job publishes no share directory. PDF output is text only, without OCR.
+Invalid UTF-8 in known text files and text over 10 MiB block publication.
+Review filenames, Word content and Excel sheet names manually. Keep originals.
+Phase 1C plans tokens in sorted file order before parallel processing. Text replacements
+use validated offsets and merge crossing matches. Restore uses a single substitution pass.
+Invalid or ambiguous mapping entries block restore. Text preserves UTF-8 bytes and line endings.
+Word replacements spanning runs inherit the first run's style. Original run boundaries,
+document metadata and byte-identical Office files are not guaranteed. Use --interactive for a summary of planned matches by category. The preview omits
+raw values. Only explicit confirmation proceeds. Decline, Enter or EOF cancel before
+creating the destination. Changes to the selected input files invalidate approval.
+--safe and --interactive are mutually exclusive. --safe applies confidence >= 0.90
+at detection and rendering time. Entropy-only findings (0.85) can remain visible.
+Use normal mode and review content before sharing. Scan uses all detectors by default.
+
+Excel supports title changes, local formula references, formula string literals,
+defined names and ordinary internal hyperlinks. Check the result in Excel before use.
+Unsupported or ambiguous renames (duplicate names, over 31 characters, dynamic INDIRECT,
+some 3D/external references, charts, pivots, tables, validations or conditional formatting)
+can stop publication. No recalculation or full Office fidelity is guaranteed.
+Comments, embedded objects, filenames and unrecognized data require manual review.
 
 ### What Gets Anonymized
 
 | Category | Examples |
 |---|---|
 | Company names | `AcmeCorp` → `company_001` |
-| Emails | `john@company.com` → `user_001@example.com` |
+| Emails | `alex@company.com` → `user_001@example.com` |
 | Internal domains | `api.company.local` → `host_001.local` |
 | Internal URLs | `https://jira.company.local/...` → `https://host_001.example.com/...` |
 | API keys | `sk_live_xxx` → `api_key_001` |
@@ -40,8 +61,8 @@ The anonymization is **fully reversible**: a mapping file is generated alongside
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # Clone the repo
-git clone https://github.com/AlexUaPy/corporate-project-anonymizer.git
-cd corporate-project-anonymizer
+git clone https://github.com/your-org/anon.git
+cd anon
 
 # Install
 uv pip install -e .
@@ -84,14 +105,14 @@ anon anonymize ./project ./project.anon \
 | Flag | Description |
 |---|---|
 | `--config FILE` | Custom rules YAML file |
-| `--safe` | Conservative mode: only high-confidence replacements |
-| `--interactive` | Preview changes before applying |
+| `--safe` | Only confidence >= 0.90. Lower confidence data may remain. |
+| `--interactive` | Confirm category summary before applying |
 | `--workers N` | Parallel workers (default: 4) |
 | `--verbose` | Debug output |
 
 **Output:**
-- Anonymized project files in `<dst>/`
-- Mapping file at `<dst>/.anon_mapping.json`
+- Reviewable files in `<dst>/share/` only. Never send the result root.
+- Mapping file at `<dst>/private/.anon_mapping.json`
 
 ### `anon restore <src> <dst>`
 
@@ -104,7 +125,7 @@ anon restore ./project.anon ./project.restored
 ### `anon scan <src>`
 
 Audit a project for sensitive data **without modifying anything**.  
-Useful in CI pipelines (exits with code 1 if sensitive data is found).
+Exit 0 for no findings in checked content, 1 for matches, 2 for incomplete scans including binary exclusions. Ignore rules still apply.
 
 ```bash
 anon scan ./project --config rules.yaml
@@ -172,10 +193,10 @@ See `configs/rules.example.yaml` for the full reference.
 ### Documents
 - **`.docx`** — Processes paragraphs, tables, headers/footers, metadata
 - **`.xlsx`** — Processes all cells across all worksheets
-- **`.pdf`** — Extracts text for anonymization, copies original structure
+- **`.pdf`** — Text-only output. Pages without extractable text block publication.
 
 ### Binary files
-Copied as-is without scanning.
+Detected binaries are excluded from share. Restore cannot recreate excluded files.
 
 ### Ignored (never copied)
 `.git/` `node_modules/` `vendor/` `dist/` `build/` `target/` `__pycache__/` `.idea/`
@@ -230,7 +251,7 @@ src/anon/
 
 - **Clean Architecture**: Domain layer has zero external dependencies. Infrastructure and framework concerns are pushed to the outermost layers.
 - **Protocol-based**: All major components (`Detector`, `Anonymizer`, `FileProcessor`, `Restorer`) are defined as `typing.Protocol`, enabling easy extension and testing.
-- **Deterministic**: Counters in `MappingDatabase` ensure same input always produces same output.
+- **Ordering**: Token allocation is independent of worker scheduling.
 - **Longest-match-first**: Replacement engine sorts by length descending to handle substring relationships correctly (e.g. `api.company.local` replaced before `company.local`).
 - **Parallel by default**: `ThreadPoolExecutor` with configurable worker count for efficient I/O-bound file processing.
 

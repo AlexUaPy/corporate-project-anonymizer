@@ -13,21 +13,26 @@ no direct infrastructure dependencies.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable
 
-from anon.anonymizers.text_anonymizer import TextAnonymizer, TextRestorer
+from anon.anonymizers.text_anonymizer import MappingPlan, TextAnonymizer, TextRestorer, spans
 from anon.detectors.custom_detector import CustomRulesDetector
 from anon.detectors.entropy_detector import EntropyDetector
 from anon.detectors.regex_detector import RegexDetector
+from anon.document_processors.content import scan_chunks
 from anon.document_processors.docx_processor import DocxProcessor
 from anon.document_processors.pdf_processor import PdfProcessor
-from anon.document_processors.text_processor import TextFileProcessor
+from anon.document_processors.text_processor import MAX_FILE_SIZE, TextFileProcessor
 from anon.document_processors.xlsx_processor import XlsxProcessor
 from anon.domain.interfaces import Detector, FileProcessor
 from anon.domain.models import (
+    DetectionMatch,
     FileProcessingResult,
     MappingDatabase,
     ProcessingMode,
@@ -48,6 +53,28 @@ logger = get_logger(__name__)
 
 # The mapping file itself must never be processed
 _ALWAYS_SKIP = frozenset({MAPPING_FILENAME})
+
+
+SAFE_THRESHOLD = 0.90
+
+
+def _snapshot(paths: list[Path]) -> dict[Path, bytes]:
+    result = {}
+    for path in paths:
+        with path.open("rb") as stream:
+            result[path] = hashlib.file_digest(stream, "sha256").digest()
+    return result
+
+
+class ConfidentDetector:
+    """Apply the same confidence policy during discovery and rendering."""
+    def __init__(self, detector: Detector) -> None:
+        self.detector = detector
+        self.name = detector.name
+
+    def detect(self, content: str, file_path: Path) -> list[DetectionMatch]:
+        return [hit for hit in self.detector.detect(content, file_path)
+                if hit.confidence >= SAFE_THRESHOLD]
 
 
 class AnonymizationService:
@@ -76,10 +103,14 @@ class AnonymizationService:
             RegexDetector(preserve_values=self._rules.preserve_values),
             EntropyDetector(preserve_values=self._rules.preserve_values),
         ]
-        if self._rules.company_names or self._rules.domains or self._rules.custom_regex:
+        if any((self._rules.company_names, self._rules.domains, self._rules.usernames,
+                self._rules.custom_regex)):
             self._detectors.append(
                 CustomRulesDetector(self._rules, preserve_values=self._rules.preserve_values)
             )
+
+        if mode == ProcessingMode.SAFE:
+            self._detectors = [ConfidentDetector(detector) for detector in self._detectors]
 
         # Build processor chain (order matters: specific before generic)
         self._doc_processors: list[FileProcessor] = [
@@ -88,8 +119,6 @@ class AnonymizationService:
             PdfProcessor(),
         ]
         self._text_processor = TextFileProcessor()
-        self._anonymizer = TextAnonymizer()
-        self._restorer = TextRestorer()
 
     def anonymize_project(
         self,
@@ -110,24 +139,110 @@ class AnonymizationService:
         """
         if not source.exists():
             raise ValueError(f"Source path does not exist: {source}")
-        if source == dest:
-            raise ValueError("Source and destination must be different paths")
-
-        dest.mkdir(parents=True, exist_ok=True)
-
-        mapping = MappingDatabase(project_name=source.name)
-
+        source, dest = source.resolve(), dest.resolve()
+        if not source.is_dir() or dest.is_relative_to(source) or source.is_relative_to(dest):
+            raise ValueError("Choose different, non-overlapping directories")
+        if dest.exists() and any(dest.iterdir()):
+            raise ValueError("Output directory must be empty")
         files = collect_files(source, self._rules.ignore_patterns)
+        targets: set[Path] = set()
+        for path in files:
+            target = path.with_suffix(".anonymized.txt") if path.suffix.lower() == ".pdf" else path
+            if target in targets:
+                raise ValueError("Conflicting output file names")
+            targets.add(target)
+        mapping = MappingDatabase(project_name=source.name)
+        snapshot = _snapshot(files) if self._mode == ProcessingMode.INTERACTIVE else None
+
+        def check_preview() -> None:
+            if snapshot is not None:
+                current = collect_files(source, self._rules.ignore_patterns)
+                if _snapshot(current) != snapshot:
+                    raise ValueError("Input changed since preview. Run again.")
+
+        failures = self._plan(files, mapping)
+        check_preview()
+        if dest.exists() and any(dest.iterdir()):
+            raise ValueError("Output directory changed since preview")
+        dest.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=dest, prefix=".pending-") as tmp:
+            stage = Path(tmp)
+            (stage / "share").mkdir()
+            result = self._stage(source, stage / "share", files, mapping, failures, progress_callback)
+            if not result.failed_files:
+                check_preview()
+                save_mapping(mapping, stage / "private")
+                (stage / "private").rename(dest / "private")
+                (stage / "share").rename(dest / "share")
+                result.mapping_path = dest / "private" / MAPPING_FILENAME
+            for item in result.file_results:
+                item.dest_path = dest / item.dest_path.relative_to(stage)
+            return result
+
+    def _plan(self, files: list[Path], mapping: MappingDatabase) -> dict[Path, str]:
+        # Discover in stable order. No worker may allocate or change a token.
+        plan = MappingPlan()
+        counts: Counter[str] = Counter()
+        changed: set[Path] = set()
+        excluded = 0
+        failures: dict[Path, str] = {}
+        for path in sorted(files):
+            if path.name.casefold() in _ALWAYS_SKIP:
+                excluded += 1
+                continue
+            try:
+                if not is_document_file(path):
+                    if is_binary_file(path):
+                        if is_text_file(path):
+                            raise ValueError("Invalid text encoding")
+                        excluded += 1
+                        continue
+                    if path.stat().st_size > MAX_FILE_SIZE:
+                        raise ValueError("Text file exceeds the processing limit")
+                for chunk in scan_chunks(path, planning=True):
+                    if not chunk:
+                        continue
+                    hits = [m for detector in self._detectors for m in detector.detect(chunk, path)]
+                    selected = spans(chunk, hits)
+                    plan.observe(chunk, selected)
+                    if selected:
+                        changed.add(path)
+                        counts.update(m.category.value for m in selected)
+            except Exception as exc:
+                failures[path] = f"Planning failed ({type(exc).__name__})"
+        plan.allocate(mapping)
+        if self._mode == ProcessingMode.INTERACTIVE:
+            if failures:
+                raise ValueError("Preview incomplete. No output published.")
+            summary = (f"Preview: {len(files)} files, {excluded} excluded, "
+                       f"{len(changed)} with matches, {sum(counts.values())} replacements")
+            details = [f"{category}: {count}" for category, count in sorted(counts.items())]
+            if not self._confirm_callback or not self._confirm_callback(summary, details):
+                raise ValueError("Cancelled. No output published.")
+        return failures
+
+    def _stage(
+        self, source: Path, dest: Path, files: list[Path], mapping: MappingDatabase,
+        failures: dict[Path, str], progress_callback: Callable[[FileProcessingResult], None] | None,
+    ) -> ProjectProcessingResult:
         logger.info("discovered_files", count=len(files), source=str(source))
 
         aggregate = ProjectProcessingResult(total_files=len(files))
+
+        anonymizer = TextAnonymizer(mapping)
 
         def _process_one(file_path: Path) -> FileProcessingResult:
             rel = file_path.relative_to(source)
             dest_path = dest / rel
 
+            if file_path in failures:
+                return FileProcessingResult(
+                    source_path=file_path, dest_path=dest_path, success=False,
+                    error=failures[file_path],
+                )
+
             # Skip the mapping file itself
-            if file_path.name in _ALWAYS_SKIP:
+            if file_path.name.casefold() in _ALWAYS_SKIP:
                 r = FileProcessingResult(
                     source_path=file_path,
                     dest_path=dest_path,
@@ -137,12 +252,22 @@ class AnonymizationService:
                 )
                 return r
 
-            # Skip binary files (copy them as-is)
-            if not is_document_file(file_path) and not is_text_file(file_path):
-                if is_binary_file(file_path):
-                    return self._copy_binary(file_path, dest_path)
-
-            return self._anonymize_file(file_path, dest_path, mapping)
+            try:
+                if not is_document_file(file_path) and is_binary_file(file_path):
+                    if is_text_file(file_path):
+                        raise ValueError("Invalid text encoding or binary content")
+                    return FileProcessingResult(
+                        source_path=file_path, dest_path=dest_path, success=True,
+                        skipped=True, skip_reason="Unverified binary excluded",
+                    )
+                return self._get_processor(file_path).process_anonymize(
+                    file_path, dest_path, mapping, self._detectors, anonymizer
+                )
+            except Exception as exc:
+                return FileProcessingResult(
+                    source_path=file_path, dest_path=dest_path, success=False,
+                    error=f"Processing failed ({type(exc).__name__})",
+                )
 
         if self._workers == 1:
             for file_path in files:
@@ -168,9 +293,7 @@ class AnonymizationService:
                     if progress_callback:
                         progress_callback(result)
 
-        mapping_path = save_mapping(mapping, dest)
-        aggregate.mapping_path = mapping_path
-
+        aggregate.file_results.sort(key=lambda item: item.source_path)
         logger.info(
             "anonymization_complete",
             processed=aggregate.processed_files,
@@ -196,7 +319,15 @@ class AnonymizationService:
         if not source.exists():
             raise ValueError(f"Source path does not exist: {source}")
 
+        source, dest = source.resolve(), dest.resolve()
+        if dest.is_relative_to(source) or source.is_relative_to(dest):
+            raise ValueError("Choose different, non-overlapping directories")
         mapping = load_mapping(source)
+        restorer = TextRestorer(mapping)
+        if (source / "private" / MAPPING_FILENAME).is_file():
+            source = source / "share"
+            if not source.is_dir():
+                raise ValueError("Missing share directory")
         dest.mkdir(parents=True, exist_ok=True)
 
         files = collect_files(source, self._rules.ignore_patterns)
@@ -206,7 +337,7 @@ class AnonymizationService:
             rel = file_path.relative_to(source)
             dest_path = dest / rel
 
-            if file_path.name in _ALWAYS_SKIP:
+            if file_path.name.casefold() in _ALWAYS_SKIP:
                 return FileProcessingResult(
                     source_path=file_path,
                     dest_path=dest_path,
@@ -219,7 +350,9 @@ class AnonymizationService:
                 if is_binary_file(file_path):
                     return self._copy_binary(file_path, dest_path)
 
-            return self._restore_file(file_path, dest_path, mapping)
+            return self._get_processor(file_path).process_restore(
+                file_path, dest_path, mapping, restorer
+            )
 
         if self._workers == 1:
             for file_path in files:
@@ -252,31 +385,26 @@ class AnonymizationService:
         """
         Scan a project and report sensitive data found without modifying anything.
         """
-        if not source.exists():
-            raise ValueError(f"Source path does not exist: {source}")
+        if not source.is_dir():
+            raise ValueError("Scan requires a project directory")
 
         files = collect_files(source, self._rules.ignore_patterns)
         scan_result = ScanResult(total_files=len(files))
 
         for file_path in files:
-            if file_path.name in _ALWAYS_SKIP:
+            if file_path.name.casefold() in _ALWAYS_SKIP:
+                scan_result.unchecked_files += 1
                 continue
-            if not is_text_file(file_path) and not is_document_file(file_path):
-                continue
-            if is_binary_file(file_path):
-                continue
-
             try:
-                content = file_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-
-            all_matches = []
-            for detector in self._detectors:
-                try:
-                    all_matches.extend(detector.detect(content, file_path))
-                except Exception:
-                    pass
+                if not is_document_file(file_path) and is_binary_file(file_path):
+                    scan_result.unchecked_files += 1
+                    continue
+                all_matches = []
+                for content in scan_chunks(file_path):
+                    for detector in self._detectors:
+                        all_matches.extend(detector.detect(content, file_path))
+            except Exception as exc:
+                raise ValueError(f"Scan incomplete ({type(exc).__name__})") from exc
 
             if all_matches:
                 scan_result.files_with_sensitive_data += 1
@@ -292,30 +420,12 @@ class AnonymizationService:
 
     # ── Private helpers ───────────────────────────────────────────────────────
 
-    def _anonymize_file(
-        self, source_path: Path, dest_path: Path, mapping: MappingDatabase
-    ) -> FileProcessingResult:
-        """Dispatch file to appropriate processor for anonymization."""
-        processor = self._get_processor(source_path)
-        return processor.process_anonymize(
-            source_path, dest_path, mapping, self._detectors, self._anonymizer
-        )
-
-    def _restore_file(
-        self, source_path: Path, dest_path: Path, mapping: MappingDatabase
-    ) -> FileProcessingResult:
-        """Dispatch file to appropriate processor for restoration."""
-        processor = self._get_processor(source_path)
-        return processor.process_restore(
-            source_path, dest_path, mapping, self._restorer
-        )
-
     def _get_processor(self, file_path: Path) -> FileProcessor:
         """Return the appropriate processor for a file type."""
         for proc in self._doc_processors:
             if proc.can_process(file_path):
-                return proc  # type: ignore[return-value]
-        return self._text_processor  # type: ignore[return-value]
+                return proc
+        return self._text_processor
 
     def _copy_binary(self, source_path: Path, dest_path: Path) -> FileProcessingResult:
         """Copy a binary file without modification."""
