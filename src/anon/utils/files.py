@@ -208,7 +208,7 @@ def collect_files(
         entries = sorted(directory.iterdir())
 
         for entry in entries:
-            if entry.is_symlink():
+            if entry.is_symlink() or entry.resolve() != entry.absolute():
                 continue
             if entry.is_dir():
                 if not is_ignored_dir(entry, extra_ignore_patterns):

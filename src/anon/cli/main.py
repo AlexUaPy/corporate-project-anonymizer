@@ -178,7 +178,7 @@ def cmd_anonymize(
         print_warning(f"{summary.failed_files} file(s) failed to process.")
         raise typer.Exit(2)
 
-    print_success(f"Review only {dest / 'share'} before sharing.")
+    print_success(f"Bundle created. Run export-ai on {dest} before sharing.")
     print_warning("Keep the result root and private mapping confidential. "
                   "Binary files are excluded. PDFs are text-only.")
 
@@ -369,9 +369,39 @@ def cmd_show_mapping(
 @app.command("version")
 def cmd_version() -> None:
     """Show the current version of anon."""
-    console.print("[bold cyan]anon[/bold cyan] v1.0.0")
+    from anon import __version__
+    console.print(f"[bold cyan]anon[/bold cyan] v{__version__}")
     console.print("Offline corporate project anonymizer")
     console.print("No data ever leaves your machine.")
+
+
+@app.command("export-ai")
+def cmd_export_ai(bundle: Path, dest: Path) -> None:
+    """Check a local bundle and create a ZIP without sending it anywhere."""
+    from anon.application.gate import export_ai
+    try:
+        report = export_ai(bundle, dest)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        typer.echo(f"Export blocked ({type(exc).__name__}). Check bundle and destination.", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Export {report['status']}. Findings: {len(report['issues'])}. See private-review.json.")
+    if report["status"] == "blocked":
+        raise typer.Exit(1)
+
+
+@app.command("restore-edited")
+def cmd_restore_edited(bundle: Path, edited: Path, original: Path, dest: Path,
+                       allow_removals: bool = typer.Option(False, "--allow-removals")) -> None:
+    """Restore a complete edited copy into a new private review directory."""
+    from anon.application.edited import restore_edited
+    try:
+        report = restore_edited(bundle, edited, original, dest, allow_removals=allow_removals)
+    except (ValueError, OSError, SyntaxError) as exc:
+        typer.echo(f"Restore blocked ({type(exc).__name__}): {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if report["risks"]:
+        typer.echo("Check risks in review.json before applying the patch.", err=True)
+    typer.echo(f"Private review ready. Changed paths: {len(report['changes'])}")
 
 
 def main() -> None:

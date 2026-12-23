@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import re
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class CustomRegexRule(BaseModel):
     """A single custom regex rule for detection."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     pattern: str = Field(description="Regex pattern to match")
     replace_template: str = Field(
@@ -37,6 +39,8 @@ class RulesConfig(BaseModel):
     Loaded from a YAML file (--config flag).
     """
 
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     company_names: list[str] = Field(
         default_factory=list,
         description="List of company names to anonymize",
@@ -61,6 +65,13 @@ class RulesConfig(BaseModel):
         default_factory=list,
         description="Values that must never be anonymized",
     )
+
+    @field_validator("company_names", "domains", "usernames")
+    @classmethod
+    def nonblank(cls, items: list[str]) -> list[str]:
+        if any(not item.strip() for item in items):
+            raise ValueError("Blank corporate rule")
+        return items
 
     @classmethod
     def empty(cls) -> "RulesConfig":

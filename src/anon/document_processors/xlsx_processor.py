@@ -67,7 +67,8 @@ class XlsxProcessor:
 
         # Scrub workbook metadata
         props = wb.properties
-        for attr in ("creator", "lastModifiedBy", "company", "title", "subject", "description"):
+        for attr in ("creator", "lastModifiedBy", "company", "title", "subject", "description",
+                     "keywords", "category", "identifier", "contentStatus"):
             try:
                 if getattr(props, attr, None):
                     setattr(props, attr, "anonymous")

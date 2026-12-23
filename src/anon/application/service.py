@@ -21,6 +21,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
 
+from anon.application import review, structure
 from anon.anonymizers.text_anonymizer import MappingPlan, TextAnonymizer, TextRestorer, spans
 from anon.detectors.custom_detector import CustomRulesDetector
 from anon.detectors.entropy_detector import EntropyDetector
@@ -98,6 +99,9 @@ class AnonymizationService:
         self._verbose = verbose
         self._confirm_callback = confirm_callback
 
+        self._layout = CustomRulesDetector(
+            RulesConfig(company_names=self._rules.company_names, domains=self._rules.domains,
+                        usernames=self._rules.usernames), preserve_values=self._rules.preserve_values)
         # Build detector stack
         self._detectors: list[Detector] = [
             RegexDetector(preserve_values=self._rules.preserve_values),
@@ -160,7 +164,7 @@ class AnonymizationService:
                 if _snapshot(current) != snapshot:
                     raise ValueError("Input changed since preview. Run again.")
 
-        failures = self._plan(files, mapping)
+        failures, paths = self._plan(source, files, mapping)
         check_preview()
         if dest.exists() and any(dest.iterdir()):
             raise ValueError("Output directory changed since preview")
@@ -168,9 +172,16 @@ class AnonymizationService:
         with TemporaryDirectory(dir=dest, prefix=".pending-") as tmp:
             stage = Path(tmp)
             (stage / "share").mkdir()
-            result = self._stage(source, stage / "share", files, mapping, failures, progress_callback)
+            result = self._stage(source, stage / "share", files, mapping, failures, progress_callback, paths)
             if not result.failed_files:
                 check_preview()
+                risks = review.review(source, stage / "share", result.file_results, mapping, self._rules)
+                if risks:
+                    logger.warning("manual_review_required", findings=len(risks),
+                                   location="private mapping metadata.review_v1")
+                structure.verify(stage / "share", result.file_results, self._layout)
+                from anon.application.gate import record
+                record(stage / "share", result.file_results, mapping, self._rules)
                 save_mapping(mapping, stage / "private")
                 (stage / "private").rename(dest / "private")
                 (stage / "share").rename(dest / "share")
@@ -179,11 +190,14 @@ class AnonymizationService:
                 item.dest_path = dest / item.dest_path.relative_to(stage)
             return result
 
-    def _plan(self, files: list[Path], mapping: MappingDatabase) -> dict[Path, str]:
+    def _plan(
+        self, source: Path, files: list[Path], mapping: MappingDatabase,
+    ) -> tuple[dict[Path, str], dict[Path, Path]]:
         # Discover in stable order. No worker may allocate or change a token.
         plan = MappingPlan()
         counts: Counter[str] = Counter()
         changed: set[Path] = set()
+        eligible: list[Path] = []
         excluded = 0
         failures: dict[Path, str] = {}
         for path in sorted(files):
@@ -199,6 +213,7 @@ class AnonymizationService:
                         continue
                     if path.stat().st_size > MAX_FILE_SIZE:
                         raise ValueError("Text file exceeds the processing limit")
+                eligible.append(path)
                 for chunk in scan_chunks(path, planning=True):
                     if not chunk:
                         continue
@@ -210,7 +225,9 @@ class AnonymizationService:
                         counts.update(m.category.value for m in selected)
             except Exception as exc:
                 failures[path] = f"Planning failed ({type(exc).__name__})"
+        parts = structure.plan_paths(source, eligible, self._layout, plan, counts, changed)
         plan.allocate(mapping)
+        paths = structure.output_paths(source, eligible, parts, mapping)
         if self._mode == ProcessingMode.INTERACTIVE:
             if failures:
                 raise ValueError("Preview incomplete. No output published.")
@@ -219,11 +236,12 @@ class AnonymizationService:
             details = [f"{category}: {count}" for category, count in sorted(counts.items())]
             if not self._confirm_callback or not self._confirm_callback(summary, details):
                 raise ValueError("Cancelled. No output published.")
-        return failures
+        return failures, paths
 
     def _stage(
         self, source: Path, dest: Path, files: list[Path], mapping: MappingDatabase,
         failures: dict[Path, str], progress_callback: Callable[[FileProcessingResult], None] | None,
+        paths: dict[Path, Path],
     ) -> ProjectProcessingResult:
         logger.info("discovered_files", count=len(files), source=str(source))
 
@@ -231,8 +249,12 @@ class AnonymizationService:
 
         anonymizer = TextAnonymizer(mapping)
 
+        # Create shared ancestors serially before Windows workers write siblings.
+        for directory in sorted({rel.parent for rel in paths.values()}):
+            (dest / directory).mkdir(parents=True, exist_ok=True)
+
         def _process_one(file_path: Path) -> FileProcessingResult:
-            rel = file_path.relative_to(source)
+            rel = paths.get(file_path, file_path.relative_to(source))
             dest_path = dest / rel
 
             if file_path in failures:
@@ -333,8 +355,13 @@ class AnonymizationService:
         files = collect_files(source, self._rules.ignore_patterns)
         aggregate = ProjectProcessingResult(total_files=len(files))
 
+        paths = structure.restore_paths(source, dest, files, mapping, restorer)
+
+        for directory in sorted({rel.parent for rel in paths.values()}):
+            (dest / directory).mkdir(parents=True, exist_ok=True)
+
         def _restore_one(file_path: Path) -> FileProcessingResult:
-            rel = file_path.relative_to(source)
+            rel = paths[file_path]
             dest_path = dest / rel
 
             if file_path.name.casefold() in _ALWAYS_SKIP:
@@ -350,8 +377,11 @@ class AnonymizationService:
                 if is_binary_file(file_path):
                     return self._copy_binary(file_path, dest_path)
 
+            record = mapping.metadata.get("python_imports_v1", {}).get(
+                file_path.relative_to(source).as_posix())
+            inverse = review.ImportRestorer(restorer, record) if record else restorer
             return self._get_processor(file_path).process_restore(
-                file_path, dest_path, mapping, restorer
+                file_path, dest_path, mapping, inverse
             )
 
         if self._workers == 1:

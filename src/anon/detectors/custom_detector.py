@@ -17,6 +17,22 @@ from anon.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+# Match only at identifier transitions. Keep case checks outside IGNORECASE.
+_LEFT = r"(?:(?<![^\W_])|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+_RIGHT = r"(?:(?![^\W_])|(?<=[a-z0-9])(?=[A-Z])|(?=[A-Z][a-z])|(?=\d))"
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_TLD = r"(?:com|org|net|io|dev|ai|co|app|cloud|tech|biz|ua|eu|uk|internal|local|corp)"
+_TAIL = r"(?::\d{1,5})?(?:[/?#][a-z0-9._~/:#?=&%+@-]*)?"
+
+
+def _company_body(name: str) -> str:
+    if len(name) < 3 or not re.fullmatch(r"[a-zA-Z0-9]+(?:[ _-][a-zA-Z0-9]+)*", name):
+        return ""
+    words = re.split(r"[ _-]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", name)
+    body = r"[ _-]?".join(map(re.escape, words))
+    return body
+
+
 class CustomRulesDetector:
     """
     Detects sensitive values based on user-configured rules.
@@ -38,26 +54,31 @@ class CustomRulesDetector:
         patterns: list[tuple[re.Pattern[str], SensitivityCategory, str]] = []
 
         # Company names: word-boundary match, case-insensitive
+        hosts = set()
         for name in self._config.company_names:
-            if not name.strip():
+            name = name.strip()
+            if not name:
                 continue
-            escaped = re.escape(name)
-            try:
-                compiled = re.compile(rf"\b({escaped})\b", re.IGNORECASE)
-                patterns.append((compiled, SensitivityCategory.COMPANY_NAME, f"company:{name}"))
-            except re.error as e:
-                logger.warning("custom_pattern_error", name=name, error=str(e))
+            body = _company_body(name)
+            identifier = rf"{_LEFT}(?i:{body}){_RIGHT}" if body else rf"\b(?i:{re.escape(name)})\b"
+            if body and "[ _-]?" in body:
+                dotted = body.replace("[ _-]?", r"\.")
+                identifier += rf"|(?<![\w.])(?i:{dotted})(?![\w.])"
+                compact = body.replace("[ _-]?", "")
+                if len(compact) >= 8:
+                    identifier += rf"|(?<=[a-z]){compact.lower()}(?=[a-z])"
+            compiled = re.compile(f"({identifier})")
+            patterns.append((compiled, SensitivityCategory.COMPANY_NAME, f"company:{name}"))
+            if body:
+                hosts.add(body.replace("[ _-]?", "-?") + rf"\.{_TLD}")
 
-        # Internal domains
-        for domain in self._config.domains:
-            if not domain.strip():
-                continue
-            escaped = re.escape(domain)
-            try:
-                compiled = re.compile(rf"\b({escaped}[a-zA-Z0-9._/\-]*)\b", re.IGNORECASE)
-                patterns.append((compiled, SensitivityCategory.DOMAIN, f"domain:{domain}"))
-            except re.error as e:
-                logger.warning("custom_pattern_error", domain=domain, error=str(e))
+        hosts.update(re.escape(d.strip().strip(".")) for d in self._config.domains if d.strip(". "))
+        for suffix in sorted(hosts):
+            host = rf"(?:{_LABEL}\.)*{suffix}(?![\w-]|\.[\w-])"
+            url = re.compile(rf"(\bhttps?://{host}{_TAIL})", re.I)
+            domain = re.compile(rf"(?<![\w.@-])({host})", re.I)
+            patterns.append((url, SensitivityCategory.URL, "corporate_url"))
+            patterns.append((domain, SensitivityCategory.DOMAIN, "corporate_domain"))
 
         # Known usernames
         for username in self._config.usernames:
@@ -88,6 +109,12 @@ class CustomRulesDetector:
         matches: list[DetectionMatch] = []
         seen_spans: set[tuple[int, int]] = set()
 
+        protected = []
+        if self._preserve:
+            tokens = r"""https?://[^\s"'<>()[\]]+|[\w-]+(?:\.[\w-]+)*"""
+            for token in re.finditer(tokens, content):
+                if token.group() in self._preserve:
+                    protected.append(token.span())
         for pattern, category, detector_name in self._compiled:
             for m in pattern.finditer(content):
                 # Try group 1 first, fall back to group 0
@@ -100,9 +127,21 @@ class CustomRulesDetector:
                     start = m.start(0)
                     end = m.end(0)
 
+                if detector_name == "corporate_domain" and file_path.suffix.lower() in {".java", ".scala"}:
+                    # A package ending in .dev or .io is not a DNS host.
+                    line = content[content.rfind("\n", 0, start) + 1:start]
+                    if re.search(r"(?:^|[;{}])\s*(?:package|import)\s+(?:static\s+)?$", line):
+                        continue
                 if not value or value in self._preserve:
                     continue
 
+                if detector_name == "corporate_url":
+                    value = value.rstrip(".,")
+                    end = start + len(value)
+                    if value in self._preserve:
+                        continue
+                if any(a <= start and end <= b for a, b in protected):
+                    continue
                 span = (start, end)
                 if span in seen_spans:
                     continue

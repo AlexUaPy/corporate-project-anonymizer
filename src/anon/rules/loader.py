@@ -14,6 +14,20 @@ from anon.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+class UniqueLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.YAMLError("Invalid mapping")
+        self.flatten_mapping(node)
+        seen = set()
+        for key, _ in node.value:
+            name = self.construct_object(key, deep=deep)
+            if not isinstance(name, str) or name in seen:
+                raise yaml.YAMLError("Duplicate or non-text key")
+            seen.add(name)
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_rules(config_path: Path) -> RulesConfig:
     """
     Load rules configuration from a YAML file.
@@ -31,18 +45,17 @@ def load_rules(config_path: Path) -> RulesConfig:
         raise ValueError(f"Config file not found: {config_path}")
 
     try:
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw = yaml.load(config_path.read_text(encoding="utf-8"), Loader=UniqueLoader)
     except yaml.YAMLError as e:
-        raise ValueError(f"Invalid YAML in config file: {e}") from e
+        raise ValueError("Invalid YAML or duplicate rule key") from None
 
     if raw is None:
-        logger.warning("config_file_empty", path=str(config_path))
-        return RulesConfig.empty()
+        raise ValueError("Empty rules file")
 
     try:
         config = RulesConfig.model_validate(raw)
     except Exception as e:
-        raise ValueError(f"Invalid config structure: {e}") from e
+        raise ValueError("Invalid rules. Check field names, values and regex syntax.") from None
 
     logger.info(
         "rules_loaded",

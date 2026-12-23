@@ -3,7 +3,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-CORE_FIELDS = ("author", "company", "title", "subject", "comments", "last_modified_by")
+CORE_FIELDS = ("author", "company", "title", "subject", "comments", "last_modified_by",
+               "keywords", "category", "identifier", "content_status")
 
 
 def paragraphs(doc: Any) -> Iterator[Any]:
